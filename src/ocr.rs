@@ -125,13 +125,17 @@ pub fn recognize(
     Ok(words)
 }
 
-/// 全局只创建一次 OCR 引擎（失败结果也缓存，避免每次截屏都重复尝试创建）。
+/// 全局只创建一次 OCR 引擎；创建失败不缓存，下次取词会重试。
 fn engine() -> Result<&'static OcrEngine, String> {
-    static ENGINE: OnceLock<Result<OcrEngine, String>> = OnceLock::new();
-    match ENGINE.get_or_init(create_engine) {
-        Ok(engine) => Ok(engine),
-        Err(e) => Err(e.clone()),
+    static ENGINE: OnceLock<OcrEngine> = OnceLock::new();
+    if let Some(engine) = ENGINE.get() {
+        return Ok(engine);
     }
+    let created = create_engine()?;
+    let _ = ENGINE.set(created);
+    ENGINE
+        .get()
+        .ok_or_else(|| "OCR 引擎初始化失败".to_string())
 }
 
 fn create_engine() -> Result<OcrEngine, String> {
