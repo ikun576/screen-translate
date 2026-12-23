@@ -1,0 +1,32 @@
+[package]
+name = "screen-translate"
+version = "0.1.0"
+edition = "2021"
+description = "屏幕取词翻译：截屏 OCR 识别英文，单击查词、拖选翻译"
+
+[[bin]]
+name = "screen-translate"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+global-hotkey = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.10", default-features = false, features = ["native-tls", "json"] }
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Security_Cryptography",
+]
+
+[profile.release]
+opt-level = 3
+strip = true
