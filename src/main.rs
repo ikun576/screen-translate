@@ -2,11 +2,154 @@
 
 mod audio;
 mod capture;
+mod clipboard;
 mod config;
 mod favorites;
+mod floater;
 mod hotkey;
+mod media;
 mod ocr;
+mod sentence;
 mod translate;
+
+/// 前台窗口记录与恢复：退出取词后把焦点还给之前的视频 / 浏览器窗口，而不是跳到面板。
+mod winfocus {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn IsWindow(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+        fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+        fn GetCurrentProcessId() -> u32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn QueryFullProcessImageNameW(h: isize, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
+        fn CloseHandle(h: isize) -> i32;
+    }
+
+    pub fn foreground() -> isize {
+        unsafe { GetForegroundWindow() }
+    }
+
+    fn process_name(hwnd: isize) -> Option<String> {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return None;
+            }
+            let h = OpenProcess(0x1000, 0, pid);
+            if h == 0 {
+                return None;
+            }
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(h);
+            if !ok {
+                return None;
+            }
+            let full = String::from_utf16_lossy(&buf[..len as usize]);
+            Some(
+                full.rsplit('\\')
+                    .next()
+                    .unwrap_or(full.as_str())
+                    .to_string(),
+            )
+        }
+    }
+
+    fn is_own_process(hwnd: isize) -> bool {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            pid == GetCurrentProcessId()
+        }
+    }
+
+    /// 判断前台窗口是否是需要用空格兜底暂停的媒体客户端：
+/// 浏览器（Edge / Chrome 等）接入 SMTC，由系统媒体接口暂停，不走空格，避免普通网页被空格滚动；
+/// 抖音、PotPlayer 等未接入 SMTC 的客户端则用空格暂停。
+    fn is_media_app(hwnd: isize) -> bool {
+        if hwnd == 0 || is_own_process(hwnd) {
+            return false;
+        }
+        let Some(name) = process_name(hwnd) else {
+            return false;
+        };
+        let n = name.to_lowercase();
+        let n = n.strip_suffix(".exe").unwrap_or(&n);
+        const BROWSERS: &[&str] = &[
+            "msedge", "chrome", "firefox", "brave", "opera", "vivaldi",
+            "360se", "360chrome", "qqbrowser", "sogouexplorer", "2345explorer",
+        ];
+        if BROWSERS.iter().any(|k| n == *k || n.contains(k)) {
+            return false;
+        }
+        const KEYS: &[&str] = &[
+            "bilibili", "哔哩哔哩", "douyin", "抖音", "qyclient", "qqlive",
+            "tenvideo", "youku", "mgtv", "iqiyi", "potplayer", "vlc", "mpv",
+            "wmplayer", "cloudmusic", "kugou", "qqmusic", "thunderplayer",
+        ];
+        KEYS.iter().any(|k| n == *k || n.contains(k))
+    }
+
+    /// 给当前前台窗口发送一次空格键（用于暂停 / 恢复没有接入 SMTC 的视频）
+    pub fn tap_space() {
+        unsafe {
+            keybd_event(0x20, 0x39, 0, 0);
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            keybd_event(0x20, 0x39, 2, 0);
+        }
+    }
+
+    /// 如果前台窗口是媒体类应用且不是本程序，发送空格尝试暂停；返回是否发送了空格
+    pub fn try_space_pause_foreground(hwnd: isize) -> bool {
+        if !is_media_app(hwnd) {
+            return false;
+        }
+        let name = process_name(hwnd).unwrap_or_default();
+        crate::debug_log(&format!("media space fallback: foreground={name:?}"));
+        tap_space();
+        true
+    }
+
+    /// 把指定窗口恢复到前台（不激活本程序窗口）
+    pub fn restore_foreground(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, 9); // SW_RESTORE
+            }
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg != 0 {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let cur = GetCurrentThreadId();
+            let attached = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, 1) != 0;
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            if attached {
+                AttachThreadInput(cur, fg_tid, 0);
+            }
+        }
+    }
+}
 
 use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, Id, LayerId, Order, Pos2, Rect, RichText, Stroke,
@@ -157,6 +300,33 @@ struct App {
     favorites_expanded: bool,
     fav_notice: Option<String>,
     fav_notice_ok: bool,
+    /// 媒体控制工作线程（取词时暂停视频，退出时恢复）
+    media_tx: Sender<media::MediaCmd>,
+    media_pause_rx: Option<Receiver<bool>>,
+    media_pause_ack_at: Option<Instant>,
+    /// 触发取词前的前台窗口句柄，退出取词后把焦点还给该窗口
+    prev_foreground: isize,
+    /// 是否通过“向前台媒体窗口发送空格”来暂停（用于没有 SMTC 的播放器）
+    used_space_pause: bool,
+    /// 暂停回执是否已处理（避免重复触发空格兜底）
+    media_pause_handled: bool,
+    /// 延迟再次恢复焦点（等窗口状态命令全部生效后用）；第三个值表示是否补发空格恢复播放
+    pending_focus_restore: Option<(Instant, isize, bool)>,
+    /// 桌面悬浮球窗口句柄与开关状态
+    floater_hwnd: isize,
+    floater_visible: bool,
+    /// 点击悬浮球弹出的「悬浮查词」小窗
+    search_open: bool,
+    search_input: String,
+    search_state: ManualState,
+    search_req_id: u64,
+    search_rx: Option<Receiver<(u64, translate::LookupOutcome)>>,
+    search_focus: bool,
+    search_copied: bool,
+    /// 上次吸附的悬浮球位置（物理像素），用于球被拖动时让小窗跟随
+    search_last_ball: Option<(i32, i32)>,
+    /// 用于后台查询线程唤醒重绘
+    repaint_ctx: egui::Context,
 }
 
 impl App {
@@ -165,6 +335,17 @@ impl App {
         let cfg = config::Config::load();
         let (lookup_tx, lookup_rx) = channel();
         let audio_tx = audio::spawn_worker();
+        let media_tx = media::spawn_worker();
+        let floater_visible = cfg.floater_visible;
+        let floater_hwnd = floater::spawn(floater_visible);
+        // 悬浮球点击监视线程：点击后唤醒 egui 处理取词
+        let floater_ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(30));
+            if floater::click_pending() {
+                floater_ctx.request_repaint();
+            }
+        });
 
         let manager = match GlobalHotKeyManager::new() {
             Ok(m) => Some(m),
@@ -201,6 +382,24 @@ impl App {
             favorites_expanded: false,
             fav_notice: None,
             fav_notice_ok: true,
+            media_tx,
+            media_pause_rx: None,
+            media_pause_ack_at: None,
+            prev_foreground: 0,
+            used_space_pause: false,
+            media_pause_handled: false,
+            pending_focus_restore: None,
+            floater_hwnd,
+            floater_visible,
+            search_open: false,
+            search_input: String::new(),
+            search_state: ManualState::Idle,
+            search_req_id: 0,
+            search_rx: None,
+            search_focus: false,
+            search_copied: false,
+            search_last_ball: None,
+            repaint_ctx: cc.egui_ctx.clone(),
         };
 
         if app.hotkey_manager.is_none() {
@@ -261,6 +460,24 @@ impl App {
 
     fn start_capture_sequence(&mut self, ctx: &egui::Context) {
         debug_log("hotkey triggered -> PendingCapture");
+        // 取词时收起悬浮查词小窗
+        self.search_open = false;
+        // 抓屏前先隐藏悬浮球，避免它出现在冻结画面里
+        floater::set_visible(self.floater_hwnd, false);
+        // 记录当前前台窗口（视频 / 浏览器等），退出取词后把焦点还回去
+        self.prev_foreground = winfocus::foreground();
+        self.pending_focus_restore = None;
+        self.used_space_pause = false;
+        self.media_pause_handled = false;
+        // 若正在播放视频/音乐，先让媒体线程暂停它，暂停确认（或超时）后再截图，保证截到静止画面
+        let (tx, rx) = channel();
+        if self.media_tx.send(media::MediaCmd::Pause(tx)).is_ok() {
+            self.media_pause_rx = Some(rx);
+            self.media_pause_ack_at = None;
+        } else {
+            self.media_pause_rx = None;
+            self.media_pause_ack_at = None;
+        }
         self.phase = Phase::PendingCapture {
             at: Instant::now(),
         };
@@ -280,6 +497,24 @@ impl App {
             Err(e) => {
                 self.notice_error = Some(format!("截屏失败：{e}"));
                 self.phase = Phase::Panel;
+                if self.floater_visible {
+                    floater::set_visible(self.floater_hwnd, true);
+                }
+                self.media_pause_rx = None;
+                self.media_pause_ack_at = None;
+                let _ = self.media_tx.send(media::MediaCmd::Resume);
+                if self.used_space_pause {
+                    self.used_space_pause = false;
+                    let prev = self.prev_foreground;
+                    if prev != 0 {
+                        winfocus::restore_foreground(prev);
+                        self.pending_focus_restore = Some((
+                            Instant::now() + Duration::from_millis(120),
+                            prev,
+                            true,
+                        ));
+                    }
+                }
                 let pos = self.saved_panel_pos.unwrap_or_else(|| {
                     let s = ctx.screen_rect();
                     egui::pos2(((s.width() - PANEL_W) * 0.5).max(20.0), ((s.height() - PANEL_H) * 0.5).max(20.0))
@@ -380,6 +615,13 @@ impl App {
         self.phase = Phase::Panel;
         self.overlay = None;
         self.ocr_rx = None;
+        if self.floater_visible {
+            floater::set_visible(self.floater_hwnd, true);
+        }
+        self.media_pause_rx = None;
+        self.media_pause_ack_at = None;
+        // 恢复取词时暂停的视频
+        let _ = self.media_tx.send(media::MediaCmd::Resume);
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
         if was_maximized {
@@ -388,7 +630,19 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // 不再把面板 Focus 到前台：把焦点还给取词前的窗口（浏览器 / 视频播放器）
+        let prev = self.prev_foreground;
+        let resume_space = self.used_space_pause;
+        self.prev_foreground = 0;
+        self.used_space_pause = false;
+        if prev != 0 {
+            winfocus::restore_foreground(prev);
+            self.pending_focus_restore =
+                Some((Instant::now() + Duration::from_millis(120), prev, resume_space));
+            ctx.request_repaint_after(Duration::from_millis(140));
+        } else if resume_space {
+            winfocus::tap_space();
+        }
         ctx.request_repaint();
     }
 
@@ -416,6 +670,310 @@ impl App {
             });
             c.request_repaint();
         });
+    }
+
+    /// 悬浮球弹出的搜索框：发起查词
+    fn start_search_lookup(&mut self) {
+        let text = self.search_input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.search_req_id += 1;
+        let req_id = self.search_req_id;
+        self.search_copied = false;
+        self.search_state = ManualState::Loading;
+        let query = classify_manual_query(&text);
+        debug_log(&format!("floater search: {text:?} -> {query:?}"));
+        let (tx, rx) = channel::<(u64, translate::LookupOutcome)>();
+        self.search_rx = Some(rx);
+        let c = self.repaint_ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = translate::lookup(&query);
+            let _ = tx.send((req_id, outcome));
+            c.request_repaint();
+        });
+    }
+
+    /// 悬浮查词小窗（无边框置顶长方形面板）：紧贴在悬浮球旁，搜索框 + 结果，卡片内英文单词可点击跳转
+    fn show_search_viewport(&mut self, ctx: &egui::Context) {
+        const BOX_W: f32 = 400.0;
+        const BOX_H: f32 = 500.0;
+
+        // 根据悬浮球当前屏幕位置计算小窗位置：优先贴在球的左侧，左边放不下就贴右侧，并夹在屏幕内
+        let ppp = ctx.pixels_per_point().max(0.1);
+        let (sw_px, sh_px) = floater::screen_size();
+        let (sw, sh) = (sw_px as f32 / ppp, sh_px as f32 / ppp);
+        let ball = floater::window_rect(self.floater_hwnd);
+        let (bx, by, bw, bh) = match ball {
+            Some((x, y, w, h)) => (
+                x as f32 / ppp,
+                y as f32 / ppp,
+                w as f32 / ppp,
+                h as f32 / ppp,
+            ),
+            None => (sw - 78.0, 240.0, 56.0, 56.0),
+        };
+        let mut px = bx - BOX_W - 10.0;
+        if px < 8.0 {
+            px = bx + bw + 10.0;
+        }
+        if px + BOX_W > sw - 8.0 {
+            px = (sw - BOX_W - 8.0).max(8.0);
+        }
+        let py = (by + bh * 0.5 - 28.0).clamp(8.0, (sh - BOX_H - 8.0).max(8.0));
+        let target_pos = egui::pos2(px, py);
+
+        let ball_key = ball.map(|b| (b.0, b.1));
+        let moved = matches!((ball_key, self.search_last_ball), (Some(a), Some(b)) if a != b);
+        self.search_last_ball = ball_key;
+
+        let viewport_id = egui::ViewportId::from_hash_of("floater_search_viewport");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("悬浮查词")
+            .with_inner_size([BOX_W, BOX_H])
+            .with_always_on_top()
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_position(target_pos)
+            .with_app_id("screen-translate-search");
+
+        let mut close = false;
+        ctx.show_viewport_immediate(viewport_id, builder, |vctx, _class| {
+            if moved {
+                vctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target_pos));
+            }
+            if vctx.input(|i| i.viewport().close_requested()) {
+                close = true;
+            }
+            if vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+
+            // 收取查询结果
+            let mut got: Option<(u64, translate::LookupOutcome)> = None;
+            let mut disconnected = false;
+            if let Some(rx) = &self.search_rx {
+                loop {
+                    match rx.try_recv() {
+                        Ok((id, outcome)) => {
+                            if id == self.search_req_id {
+                                got = Some((id, outcome));
+                                break;
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if disconnected {
+                self.search_rx = None;
+            }
+            if let Some((_, outcome)) = got {
+                self.search_rx = None;
+                self.search_copied = false;
+                self.search_state = match outcome {
+                    translate::LookupOutcome::Word(w) => ManualState::Word(w),
+                    translate::LookupOutcome::Sentence {
+                        source_text,
+                        translation,
+                        engine,
+                    } => ManualState::Sentence {
+                        source: source_text,
+                        translation,
+                        engine,
+                    },
+                    translate::LookupOutcome::Error(e) => ManualState::Error(e),
+                };
+            }
+
+            let mut submit = false;
+            let mut jump: Option<String> = None;
+            let focus_now = self.search_focus;
+            self.search_focus = false;
+
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(203, 213, 225)))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(12, 10)),
+                )
+                .show(vctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let btn_w = 60.0;
+                        let close_w = 26.0;
+                        let clear_w = 48.0;
+                        let input_w =
+                            (ui.available_width() - btn_w - close_w - clear_w - 24.0).max(120.0);
+                        let search_id = egui::Id::new("floater_search_input");
+                        let mut search_out = egui::TextEdit::singleline(&mut self.search_input)
+                            .id(search_id)
+                            .hint_text("输入英文单词、短语或句子…（右键粘贴）")
+                            .desired_width(input_w)
+                            .margin(egui::Margin::symmetric(10, 7))
+                            .show(ui);
+                        if search_out.response.secondary_clicked() {
+                            if let Some(clip) = clipboard::get_text() {
+                                paste_into_text_edit(
+                                    vctx,
+                                    &mut search_out,
+                                    search_id,
+                                    &mut self.search_input,
+                                    &clip,
+                                );
+                            } else {
+                                search_out.response.request_focus();
+                            }
+                        }
+                        let resp = search_out.response.clone();
+                        if focus_now {
+                            resp.request_focus();
+                            vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        }
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter && (resp.has_focus() || resp.lost_focus()) {
+                            submit = true;
+                        }
+                        ui.add_space(4.0);
+                        let clear_btn = egui::Button::new(
+                            RichText::new("清空").size(12.5).color(Color32::from_gray(95)),
+                        )
+                        .fill(Color32::from_rgb(241, 245, 249))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(214, 222, 236)))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .min_size(egui::vec2(clear_w, 31.0));
+                        if ui
+                            .add(clear_btn)
+                            .on_hover_text("清空输入框")
+                            .clicked()
+                        {
+                            clear_text_edit(
+                                vctx,
+                                &mut search_out,
+                                search_id,
+                                &mut self.search_input,
+                            );
+                        }
+                        ui.add_space(4.0);
+                        let btn = egui::Button::new(
+                            RichText::new("查询").size(14.0).strong().color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(37, 99, 235))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .min_size(egui::vec2(btn_w, 31.0));
+                        if ui.add(btn).clicked() {
+                            submit = true;
+                        }
+                        ui.add_space(2.0);
+                        let close_btn = egui::Button::new(
+                            RichText::new("✕").size(13.0).color(Color32::from_gray(120)),
+                        )
+                        .frame(false)
+                        .min_size(egui::vec2(close_w, 28.0));
+                        if ui
+                            .add(close_btn)
+                            .on_hover_text("关闭（Esc）")
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("floater_search_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match &self.search_state {
+                            ManualState::Idle => {
+                                ui.add_space(60.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("输入英文单词、短语或句子，按 Enter 查询")
+                                            .size(13.0)
+                                            .color(Color32::from_gray(140)),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("查询结果里的英文单词都可以点击跳转")
+                                            .size(11.5)
+                                            .color(Color32::from_gray(160)),
+                                    );
+                                });
+                            }
+                            ManualState::Loading => {
+                                ui.add_space(60.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.add(egui::Spinner::new());
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("正在查询…")
+                                            .size(14.0)
+                                            .color(Color32::from_gray(120)),
+                                    );
+                                });
+                            }
+                            ManualState::Word(w) => {
+                                if let Some(jw) = draw_word_card(
+                                    ui,
+                                    w,
+                                    &self.audio_tx,
+                                    None,
+                                    &mut self.favorites,
+                                ) {
+                                    jump = Some(jw);
+                                }
+                            }
+                            ManualState::Sentence {
+                                source,
+                                translation,
+                                engine,
+                            } => {
+                                draw_sentence_card(
+                                    ui,
+                                    source,
+                                    translation,
+                                    engine,
+                                    &mut self.search_copied,
+                                    &mut jump,
+                                );
+                            }
+                            ManualState::Error(e) => {
+                                ui.label(
+                                    RichText::new("查询失败")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(205, 55, 55)),
+                                );
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(e.as_str())
+                                            .size(13.0)
+                                            .color(Color32::from_rgb(125, 60, 60)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                });
+
+            if submit {
+                self.start_search_lookup();
+            } else if let Some(w) = jump {
+                self.search_input = w;
+                self.start_search_lookup();
+            }
+        });
+
+        if close {
+            self.search_open = false;
+        }
     }
 
     fn show_panel(&mut self, ctx: &egui::Context) {
@@ -495,6 +1053,7 @@ impl App {
         let mut start_recording = false;
         let mut cancel_recording = false;
         let mut submit_manual = false;
+        let mut jump_word: Option<String> = None;
         let mut do_export = false;
         let mut remove_fav: Option<String> = None;
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -551,6 +1110,54 @@ impl App {
                     start_recording = true;
                 }
             });
+            // ---------- 悬浮窗开关 ----------
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("悬浮窗")
+                        .size(13.0)
+                        .strong()
+                        .color(Color32::from_gray(75)),
+                );
+                ui.add_space(4.0);
+                let on = self.floater_visible;
+                let (label, fg, fill, stroke_col) = if on {
+                    (
+                        "● 已开启",
+                        Color32::from_rgb(30, 130, 70),
+                        Color32::from_rgb(232, 248, 238),
+                        Color32::from_rgb(170, 224, 190),
+                    )
+                } else {
+                    (
+                        "○ 已关闭",
+                        Color32::from_rgb(110, 118, 132),
+                        Color32::from_rgb(245, 247, 251),
+                        Color32::from_rgb(214, 222, 236),
+                    )
+                };
+                let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(fg))
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, stroke_col))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .min_size(egui::vec2(78.0, 25.0));
+                if ui
+                    .add(btn)
+                    .on_hover_text("点击开启 / 关闭桌面悬浮窗")
+                    .clicked()
+                {
+                    self.floater_visible = !self.floater_visible;
+                    self.cfg.floater_visible = self.floater_visible;
+                    self.cfg.save();
+                    floater::set_visible(self.floater_hwnd, self.floater_visible);
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("置顶小圆钮，点击打开搜索框，可拖动")
+                        .size(11.5)
+                        .color(Color32::from_gray(140)),
+                );
+            });
             if self.recording {
                 ui.add_space(4.0);
                 ui.label(
@@ -594,16 +1201,48 @@ impl App {
             );
             ui.add_space(3.0);
             ui.horizontal(|ui| {
-                let input_w = (ui.available_width() - 76.0).max(120.0);
-                let input_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.manual_input)
-                        .hint_text("输入英文单词、短语或句子…")
-                        .desired_width(input_w)
-                        .margin(egui::Margin::symmetric(10, 7)),
-                );
+                let clear_w = 48.0;
+                let input_w = (ui.available_width() - 64.0 - clear_w - 16.0).max(120.0);
+                let manual_id = ui.make_persistent_id("manual_query_input");
+                let mut manual_out = egui::TextEdit::singleline(&mut self.manual_input)
+                    .id(manual_id)
+                    .hint_text("输入英文单词、短语或句子…（右键粘贴）")
+                    .desired_width(input_w)
+                    .margin(egui::Margin::symmetric(10, 7))
+                    .show(ui);
+                if manual_out.response.secondary_clicked() {
+                    if let Some(clip) = clipboard::get_text() {
+                        paste_into_text_edit(
+                            ui.ctx(),
+                            &mut manual_out,
+                            manual_id,
+                            &mut self.manual_input,
+                            &clip,
+                        );
+                    } else {
+                        manual_out.response.request_focus();
+                    }
+                }
+                let input_resp = manual_out.response.clone();
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if enter && (input_resp.has_focus() || input_resp.lost_focus()) {
                     submit_manual = true;
+                }
+                ui.add_space(4.0);
+                let clear_btn = egui::Button::new(
+                    RichText::new("清空").size(12.5).color(Color32::from_gray(95)),
+                )
+                .fill(Color32::from_rgb(241, 245, 249))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(214, 222, 236)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .min_size(egui::vec2(clear_w, 31.0));
+                if ui.add(clear_btn).on_hover_text("清空输入框").clicked() {
+                    clear_text_edit(
+                        ui.ctx(),
+                        &mut manual_out,
+                        manual_id,
+                        &mut self.manual_input,
+                    );
                 }
                 ui.add_space(4.0);
                 let btn = egui::Button::new(
@@ -621,7 +1260,7 @@ impl App {
             });
             ui.add_space(7.0);
             // 结果区高度自适应：占满窗口剩余空间，给下方收藏夹、说明与页脚留出位置
-            let mut reserve = 245.0_f32;
+            let mut reserve = 275.0_f32;
             if self.fav_notice.is_some() {
                 reserve += 40.0;
             }
@@ -677,7 +1316,11 @@ impl App {
                                 });
                             }
                             ManualState::Word(w) => {
-                                draw_word_card(ui, w, &self.audio_tx, None, &mut self.favorites);
+                                if let Some(jw) =
+                                    draw_word_card(ui, w, &self.audio_tx, None, &mut self.favorites)
+                                {
+                                    jump_word = Some(jw);
+                                }
                             }
                             ManualState::Sentence {
                                 source,
@@ -690,6 +1333,7 @@ impl App {
                                     translation,
                                     engine,
                                     &mut self.manual_copied,
+                                    &mut jump_word,
                                 );
                             }
                             ManualState::Error(e) => {
@@ -890,6 +1534,9 @@ impl App {
         }
         if submit_manual {
             self.start_manual_lookup(ctx);
+        } else if let Some(w) = jump_word {
+            self.manual_input = w;
+            self.start_manual_lookup(ctx);
         }
         if do_export {
             match self.favorites.export_csv() {
@@ -911,8 +1558,27 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if HOTKEY_PRESSED.swap(false, Ordering::SeqCst) && matches!(self.phase, Phase::Panel) {
-            self.start_capture_sequence(ctx);
+        let hotkey_pressed = HOTKEY_PRESSED.swap(false, Ordering::SeqCst);
+        let floater_clicked = floater::take_clicked();
+        if matches!(self.phase, Phase::Panel) {
+            if hotkey_pressed {
+                self.start_capture_sequence(ctx);
+            }
+            if floater_clicked {
+                // 点击悬浮球：在悬浮球旁边展开/收起查词搜索框（不触发截屏取词）
+                debug_log(&format!(
+                    "floater clicked -> toggle search box (open={})",
+                    self.search_open
+                ));
+                if self.search_open {
+                    self.search_open = false;
+                } else {
+                    self.search_open = true;
+                    self.search_focus = true;
+                    self.search_last_ball = None;
+                }
+                ctx.request_repaint();
+            }
         }
 
         match self.phase {
@@ -950,9 +1616,68 @@ impl eframe::App for App {
                     }
                 }
                 self.show_panel(ctx);
+                // 退出取词后延迟再恢复一次前台窗口，防止窗口状态命令把面板重新激活
+                if let Some((when, hwnd, send_space)) = self.pending_focus_restore {
+                    let now = Instant::now();
+                    if now >= when {
+                        self.pending_focus_restore = None;
+                        winfocus::restore_foreground(hwnd);
+                        if send_space {
+                            // 让焦点稳定回到视频窗口后再补发空格恢复播放
+                            std::thread::sleep(Duration::from_millis(45));
+                            winfocus::tap_space();
+                            debug_log("media space resume sent");
+                        }
+                    } else {
+                        ctx.request_repaint_after(when - now);
+                    }
+                }
+                if self.search_open {
+                    self.show_search_viewport(ctx);
+                }
             }
             Phase::PendingCapture { at } => {
-                if at.elapsed() >= Duration::from_millis(120) {
+                let mut pause_acked = false;
+                let mut pause_result: Option<bool> = None;
+                if let Some(rx) = &self.media_pause_rx {
+                    match rx.try_recv() {
+                        Ok(ok) => {
+                            debug_log(&format!("media pause ack: {ok}"));
+                            self.media_pause_ack_at = Some(Instant::now());
+                            pause_acked = true;
+                            pause_result = Some(ok);
+                        }
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => {
+                            self.media_pause_ack_at = Some(Instant::now());
+                            pause_acked = true;
+                            pause_result = Some(false);
+                        }
+                    }
+                }
+                if pause_acked {
+                    self.media_pause_rx = None;
+                }
+                // SMTC 没有找到正在播放的会话（例如未接入 SMTC 的客户端）：向前台视频窗口发送空格暂停
+                if let Some(ok) = pause_result {
+                    if !self.media_pause_handled {
+                        self.media_pause_handled = true;
+                        if !ok && self.prev_foreground != 0 {
+                            self.used_space_pause =
+                                winfocus::try_space_pause_foreground(self.prev_foreground);
+                            if self.used_space_pause {
+                                self.media_pause_ack_at = Some(Instant::now());
+                            }
+                        }
+                    }
+                }
+                let elapsed = at.elapsed();
+                // 面板移出屏幕后至少等 120ms；若暂停了视频，再等 70ms 让画面稳定在暂停帧；最多等 350ms
+                let paused_ready = match self.media_pause_ack_at {
+                    Some(t) => t.elapsed() >= Duration::from_millis(70) || elapsed >= Duration::from_millis(400),
+                    None => elapsed >= Duration::from_millis(350),
+                };
+                if elapsed >= Duration::from_millis(120) && paused_ready {
                     self.start_overlay(ctx);
                 } else {
                     ctx.request_repaint_after(Duration::from_millis(8));
@@ -1611,7 +2336,7 @@ fn overlay_frame(
     ov.hint_rect = hint_resp.response.rect;
 
     // ---------- 查询结果卡片 ----------
-    draw_card(ctx, ov, audio_tx, favorites, screen_rect);
+    draw_card(ctx, ov, audio_tx, lookup_tx, favorites, screen_rect);
 
     ctx.request_repaint();
 }
@@ -1658,6 +2383,7 @@ fn draw_card(
     ctx: &egui::Context,
     ov: &mut OverlayState,
     audio_tx: &Sender<audio::AudioCmd>,
+    lookup_tx: &Sender<LookupMsg>,
     favorites: &mut favorites::Favorites,
     screen: Rect,
 ) {
@@ -1665,6 +2391,7 @@ fn draw_card(
         ov.card_rect = Rect::NOTHING;
         return;
     };
+    let mut jumped: Option<String> = None;
     let w = card.size.x.max(120.0);
     let h = card.size.y;
     let anchor = card.anchor;
@@ -1701,14 +2428,25 @@ fn draw_card(
                             });
                         }
                         CardState::Word(wr) => {
-                            draw_word_card(ui, wr, audio_tx, Some(230.0), favorites);
+                            if let Some(jw) =
+                                draw_word_card(ui, wr, audio_tx, Some(300.0), favorites)
+                            {
+                                jumped = Some(jw);
+                            }
                         }
                         CardState::Sentence {
                             source,
                             translation,
                             engine,
                         } => {
-                            draw_sentence_card(ui, source, translation, engine, &mut card.copied);
+                            draw_sentence_card(
+                                ui,
+                                source,
+                                translation,
+                                engine,
+                                &mut card.copied,
+                                &mut jumped,
+                            );
                         }
                         CardState::Error(e) => {
                             ui.label(
@@ -1742,6 +2480,11 @@ fn draw_card(
     if let Some(card) = ov.card.as_mut() {
         card.size = rect.size();
     }
+    // 点击了卡片里的某个英文单词：跳转到这个单词的翻译（卡片位置保持不变）
+    if let Some(w) = jumped {
+        debug_log(&format!("card word jump -> {w}"));
+        start_lookup(ctx, ov, lookup_tx, translate::Query::Word(w), anchor);
+    }
 }
 
 fn draw_word_card(
@@ -1750,7 +2493,8 @@ fn draw_word_card(
     audio_tx: &Sender<audio::AudioCmd>,
     def_max_height: Option<f32>,
     favorites: &mut favorites::Favorites,
-) {
+) -> Option<String> {
+    let mut jumped: Option<String> = None;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(&wr.word)
@@ -1758,39 +2502,42 @@ fn draw_word_card(
                 .strong()
                 .color(Color32::from_rgb(20, 26, 38)),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let is_fav = favorites.contains(&wr.word);
-            let (label, fg, fill, stroke_col) = if is_fav {
-                (
-                    "★ 已收藏",
-                    Color32::from_rgb(176, 116, 0),
-                    Color32::from_rgb(255, 246, 212),
-                    Color32::from_rgb(244, 203, 104),
-                )
+        let is_fav = favorites.contains(&wr.word);
+        let (label, fg, fill, stroke_col) = if is_fav {
+            (
+                "★ 已收藏",
+                Color32::from_rgb(176, 116, 0),
+                Color32::from_rgb(255, 246, 212),
+                Color32::from_rgb(244, 203, 104),
+            )
+        } else {
+            (
+                "☆ 收藏",
+                Color32::from_rgb(92, 103, 122),
+                Color32::from_rgb(245, 247, 251),
+                Color32::from_rgb(214, 222, 236),
+            )
+        };
+        // 固定宽度并靠右放置，避免子 right_to_left 布局溢出卡片右边缘
+        let btn_w = 86.0_f32;
+        let free = ui.available_width();
+        ui.add_space((free - btn_w - 4.0).max(6.0));
+        let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(fg))
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, stroke_col))
+            .corner_radius(egui::CornerRadius::same(7))
+            .min_size(egui::vec2(btn_w, 25.0));
+        if ui
+            .add(btn)
+            .on_hover_text(if is_fav {
+                "点击取消收藏"
             } else {
-                (
-                    "☆ 收藏",
-                    Color32::from_rgb(92, 103, 122),
-                    Color32::from_rgb(245, 247, 251),
-                    Color32::from_rgb(214, 222, 236),
-                )
-            };
-            let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(fg))
-                .fill(fill)
-                .stroke(Stroke::new(1.0_f32, stroke_col))
-                .corner_radius(egui::CornerRadius::same(7));
-            if ui
-                .add(btn)
-                .on_hover_text(if is_fav {
-                    "点击取消收藏"
-                } else {
-                    "收藏这个单词"
-                })
-                .clicked()
-            {
-                favorites.toggle(wr);
-            }
-        });
+                "收藏这个单词"
+            })
+            .clicked()
+        {
+            favorites.toggle(wr);
+        }
     });
     if wr.uk_phone.is_some() || wr.us_phone.is_some() {
         ui.add_space(3.0);
@@ -1815,7 +2562,13 @@ fn draw_word_card(
             }
         });
     }
-    if !wr.lines.is_empty() {
+    let has_body = !wr.lines.is_empty()
+        || !wr.forms.is_empty()
+        || !wr.derivatives.is_empty()
+        || wr.root_note.is_some()
+        || !wr.synonyms.is_empty()
+        || !wr.phrases.is_empty();
+    if has_body {
         ui.add_space(5.0);
         ui.separator();
         ui.add_space(3.0);
@@ -1823,13 +2576,14 @@ fn draw_word_card(
             egui::ScrollArea::vertical()
                 .id_salt("word_card_defs")
                 .max_height(max_h)
-                .show(ui, |ui| draw_word_lines(ui, wr));
+                .auto_shrink([false, true])
+                .show(ui, |ui| draw_word_body(ui, wr, &mut jumped));
         } else {
-            draw_word_lines(ui, wr);
+            draw_word_body(ui, wr, &mut jumped);
         }
     }
     if let Some(tr) = &wr.translation {
-        if !wr.lines.is_empty() {
+        if has_body {
             ui.add_space(2.0);
             ui.separator();
         }
@@ -1850,17 +2604,210 @@ fn draw_word_card(
     }
     ui.add_space(4.0);
     ui.label(
+        RichText::new("点击卡片里的英文单词可继续查询")
+            .size(11.0)
+            .color(Color32::from_gray(145)),
+    );
+    ui.add_space(1.0);
+    ui.label(
         RichText::new(format!("来源：{}", wr.source))
             .size(11.0)
             .color(Color32::from_gray(140)),
     );
+    jumped
 }
 
-fn draw_word_lines(ui: &mut egui::Ui, wr: &translate::WordResult) {
+const LINK_BLUE: Color32 = Color32::from_rgb(29, 78, 216);
+
+fn has_ascii_alpha(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn set_jump(jumped: &mut Option<String>, word: &str) {
+    if jumped.is_none() {
+        let w = word.trim();
+        if !w.is_empty() {
+            *jumped = Some(w.to_string());
+        }
+    }
+}
+
+/// 右键直接粘贴（类似 Windows 终端）：直接用剪贴板内容替换整个输入框（原有内容自动清除，不叠加），
+/// 单行输入框里换行会转成空格；粘贴后光标停在末尾并保持焦点。
+fn paste_into_text_edit(
+    ctx: &egui::Context,
+    out: &mut egui::text_edit::TextEditOutput,
+    id: egui::Id,
+    text: &mut String,
+    clip: &str,
+) {
+    let insert: String = clip
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+        .collect();
+    let insert = insert.trim().to_string();
+    if insert.is_empty() {
+        return;
+    }
+    *text = insert;
+    let new_idx = text.chars().count();
+    out.state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(new_idx),
+        )));
+    out.state.clone().store(ctx, id);
+    out.response.request_focus();
+    ctx.request_repaint();
+}
+
+/// 一键清空输入框：清掉文字、光标回到开头并保持焦点
+fn clear_text_edit(
+    ctx: &egui::Context,
+    out: &mut egui::text_edit::TextEditOutput,
+    id: egui::Id,
+    text: &mut String,
+) {
+    text.clear();
+    out.state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(0),
+        )));
+    out.state.clone().store(ctx, id);
+    out.response.request_focus();
+    ctx.request_repaint();
+}
+
+/// 可点击的英文单词：悬停变手型 + 下划线 + 提示，点击后写入 jumped
+fn word_link(
+    ui: &mut egui::Ui,
+    word: &str,
+    size: f32,
+    color: Color32,
+    strong: bool,
+    jumped: &mut Option<String>,
+) {
+    let w = word.trim();
+    if w.is_empty() {
+        return;
+    }
+    let mut rt = RichText::new(w).size(size).color(color);
+    if strong {
+        rt = rt.strong();
+    }
+    let resp = ui
+        .add(
+            egui::Label::new(rt)
+                .sense(egui::Sense::click())
+                .selectable(false),
+        )
+        .on_hover_text(format!("点击查询「{w}」"));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let r = resp.rect;
+        let y = (r.bottom() - 1.5).min(r.center().y + size * 0.55);
+        ui.painter().line_segment(
+            [egui::pos2(r.left(), y), egui::pos2(r.right(), y)],
+            Stroke::new(1.3_f32, color),
+        );
+    }
+    if resp.clicked() {
+        set_jump(jumped, w);
+    }
+}
+
+/// 把中英混排文本切成（片段, 是否英文单词）：
+/// 连续英文字母（允许中间带 ' 或 -）算一个单词；其余文本按标点/最多 6 字符切块，便于在横向流式布局中自动换行。
+fn split_mixed_tokens(s: &str) -> Vec<(&str, bool)> {
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let n = chars.len();
+    let mut out: Vec<(&str, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let (start_byte, c) = chars[i];
+        if c.is_ascii_alphabetic() {
+            let mut j = i + 1;
+            while j < n {
+                let cj = chars[j].1;
+                if cj.is_ascii_alphabetic() {
+                    j += 1;
+                } else if (cj == '\'' || cj == '’' || cj == '-')
+                    && j + 1 < n
+                    && chars[j + 1].1.is_ascii_alphabetic()
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let end_byte = if j < n { chars[j].0 } else { s.len() };
+            out.push((&s[start_byte..end_byte], true));
+            i = j;
+        } else {
+            let mut j = i;
+            while j < n {
+                let cj = chars[j].1;
+                if cj.is_ascii_alphabetic() {
+                    break;
+                }
+                j += 1;
+                if matches!(cj, '，' | '。' | '；' | '：' | '、' | '）' | '】' | '》' | '\n') {
+                    break;
+                }
+                if j - i >= 6 {
+                    break;
+                }
+            }
+            let end_byte = if j < n { chars[j].0 } else { s.len() };
+            let seg = &s[start_byte..end_byte];
+            if !seg.is_empty() {
+                out.push((seg, false));
+            }
+            i = j;
+        }
+    }
+    out
+}
+
+/// 在横向流式布局（调用方需设 item_spacing.x = 0.0）中渲染中英混排文本，英文单词全部可点击
+fn render_mixed_links(
+    ui: &mut egui::Ui,
+    text: &str,
+    size: f32,
+    base_color: Color32,
+    link_color: Color32,
+    strong_links: bool,
+    jumped: &mut Option<String>,
+) {
+    for (seg, is_word) in split_mixed_tokens(text) {
+        if is_word {
+            word_link(ui, seg, size, link_color, strong_links, jumped);
+        } else {
+            let cleaned: String = seg
+                .chars()
+                .map(|c| if c == '\n' { ' ' } else { c })
+                .collect();
+            if cleaned.trim().is_empty() && seg.contains('\n') {
+                continue;
+            }
+            ui.label(RichText::new(cleaned).size(size).color(base_color));
+        }
+    }
+}
+
+/// 单词卡片正文：主要翻译 + 变形 / 派生词 / 词根 / 近义词 / 词组搭配（英文均可用鼠标点击跳转查词）
+fn draw_word_body(
+    ui: &mut egui::Ui,
+    wr: &translate::WordResult,
+    jumped: &mut Option<String>,
+) {
+    let def_color = Color32::from_rgb(30, 36, 48);
     for line in &wr.lines {
         let (pos, def) = split_pos(line);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 7.0;
+            ui.spacing_mut().item_spacing.y = 2.0;
             if let Some(p) = &pos {
                 ui.label(
                     RichText::new(p)
@@ -1869,14 +2816,222 @@ fn draw_word_lines(ui: &mut egui::Ui, wr: &translate::WordResult) {
                         .color(Color32::from_rgb(37, 99, 235)),
                 );
             }
-            ui.label(
-                RichText::new(def)
-                    .size(15.0)
-                    .color(Color32::from_rgb(30, 36, 48)),
-            );
+            if has_ascii_alpha(&def) {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                render_mixed_links(ui, &def, 15.0, def_color, LINK_BLUE, false, jumped);
+            } else {
+                ui.label(RichText::new(&def).size(15.0).color(def_color));
+            }
         });
         ui.add_space(3.0);
     }
+
+    if !wr.forms.is_empty() {
+        draw_section_title(ui, "变形");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (i, (name, value)) in wr.forms.iter().enumerate() {
+                if i > 0 {
+                    ui.label(
+                        RichText::new("·")
+                            .size(12.0)
+                            .color(Color32::from_gray(165)),
+                    );
+                }
+                ui.label(
+                    RichText::new(name.as_str())
+                        .size(12.5)
+                        .color(Color32::from_gray(115)),
+                );
+                if has_ascii_alpha(value) {
+                    render_mixed_links(
+                        ui,
+                        value,
+                        13.5,
+                        Color32::from_rgb(28, 64, 145),
+                        LINK_BLUE,
+                        true,
+                        jumped,
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(value.as_str())
+                            .size(13.5)
+                            .strong()
+                            .color(Color32::from_rgb(28, 64, 145)),
+                    );
+                }
+            }
+        });
+    }
+
+    if !wr.derivatives.is_empty() {
+        draw_section_title(ui, "派生词");
+        for (pos, words) in &wr.derivatives {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if !pos.is_empty() {
+                    ui.label(
+                        RichText::new(pos.as_str())
+                            .size(13.0)
+                            .strong()
+                            .color(Color32::from_rgb(37, 99, 235)),
+                    );
+                }
+                for (idx, e) in words.iter().enumerate() {
+                    if idx > 0 {
+                        ui.label(
+                            RichText::new("；")
+                                .size(13.0)
+                                .color(Color32::from_gray(160)),
+                        );
+                    }
+                    render_mixed_links(
+                        ui,
+                        &e.word,
+                        13.2,
+                        Color32::from_rgb(40, 48, 62),
+                        LINK_BLUE,
+                        true,
+                        jumped,
+                    );
+                    if !e.tran.is_empty() {
+                        let t = translate::truncate_chars(&e.tran, 20);
+                        ui.label(
+                            RichText::new(format!("（{t}）"))
+                                .size(12.0)
+                                .color(Color32::from_gray(125)),
+                        );
+                    }
+                }
+            });
+            ui.add_space(1.0);
+        }
+    }
+
+    if let Some(note) = &wr.root_note {
+        draw_section_title(ui, "词根 · 词源");
+        if has_ascii_alpha(note) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
+                render_mixed_links(
+                    ui,
+                    note,
+                    12.8,
+                    Color32::from_rgb(62, 72, 90),
+                    LINK_BLUE,
+                    false,
+                    jumped,
+                );
+            });
+        } else {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(note.as_str())
+                        .size(12.8)
+                        .color(Color32::from_rgb(62, 72, 90)),
+                )
+                .wrap(),
+            );
+        }
+    }
+
+    if !wr.synonyms.is_empty() {
+        draw_section_title(ui, "近义词");
+        for g in &wr.synonyms {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if !g.pos.is_empty() {
+                    ui.label(
+                        RichText::new(g.pos.as_str())
+                            .size(13.0)
+                            .strong()
+                            .color(Color32::from_rgb(37, 99, 235)),
+                    );
+                    ui.add_space(5.0);
+                }
+                for (i, w) in g.words.iter().enumerate() {
+                    if i > 0 {
+                        ui.label(
+                            RichText::new(", ")
+                                .size(13.2)
+                                .color(Color32::from_gray(150)),
+                        );
+                    }
+                    render_mixed_links(
+                        ui,
+                        w,
+                        13.2,
+                        Color32::from_rgb(40, 48, 62),
+                        LINK_BLUE,
+                        true,
+                        jumped,
+                    );
+                }
+                if !g.tran.is_empty() {
+                    ui.add_space(3.0);
+                    let t = translate::truncate_chars(&g.tran, 26);
+                    ui.label(
+                        RichText::new(format!("（{t}）"))
+                            .size(12.0)
+                            .color(Color32::from_gray(125)),
+                    );
+                }
+            });
+            ui.add_space(1.0);
+        }
+    }
+
+    if !wr.phrases.is_empty() {
+        draw_section_title(ui, "词组搭配");
+        for (ph, tr) in &wr.phrases {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
+                render_mixed_links(
+                    ui,
+                    ph,
+                    13.2,
+                    Color32::from_rgb(28, 64, 145),
+                    LINK_BLUE,
+                    true,
+                    jumped,
+                );
+                if !tr.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(tr.as_str())
+                            .size(13.0)
+                            .color(Color32::from_rgb(70, 80, 96)),
+                    );
+                }
+            });
+            ui.add_space(1.0);
+        }
+    }
+}
+
+fn draw_section_title(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(236, 241, 249))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(7, 2))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(title)
+                        .size(12.0)
+                        .strong()
+                        .color(Color32::from_rgb(84, 101, 130)),
+                );
+            });
+    });
+    ui.add_space(3.0);
 }
 
 fn draw_sentence_card(
@@ -1885,6 +3040,7 @@ fn draw_sentence_card(
     translation: &str,
     engine: &str,
     copied: &mut bool,
+    jumped: &mut Option<String>,
 ) {
     ui.label(
         RichText::new("整句翻译")
@@ -1893,14 +3049,19 @@ fn draw_sentence_card(
             .color(Color32::from_rgb(37, 99, 235)),
     );
     ui.add_space(3.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(source)
-                .size(12.5)
-                .color(Color32::from_gray(115)),
-        )
-        .wrap(),
-    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.spacing_mut().item_spacing.y = 2.0;
+        render_mixed_links(
+            ui,
+            source,
+            12.5,
+            Color32::from_gray(115),
+            LINK_BLUE,
+            false,
+            jumped,
+        );
+    });
     ui.add_space(4.0);
     ui.separator();
     ui.add_space(4.0);
@@ -1912,6 +3073,9 @@ fn draw_sentence_card(
         )
         .wrap(),
     );
+    ui.add_space(8.0);
+    let structure = sentence::analyze(source);
+    draw_sentence_structure(ui, &structure, jumped);
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         let label = if *copied { "已复制 ✓" } else { "复制译文" };
@@ -1927,6 +3091,170 @@ fn draw_sentence_card(
             );
         });
     });
+}
+
+fn role_style(role: &str) -> (Color32, Color32) {
+    match role {
+        "主语" => (Color32::from_rgb(219, 234, 254), Color32::from_rgb(30, 64, 175)),
+        "谓语" => (Color32::from_rgb(255, 237, 213), Color32::from_rgb(154, 52, 18)),
+        "宾语" => (Color32::from_rgb(220, 252, 231), Color32::from_rgb(22, 101, 52)),
+        "间接宾语" => (Color32::from_rgb(209, 250, 229), Color32::from_rgb(6, 95, 70)),
+        "直接宾语" => (Color32::from_rgb(220, 252, 231), Color32::from_rgb(22, 101, 52)),
+        "宾语补足语" => (Color32::from_rgb(204, 251, 241), Color32::from_rgb(15, 118, 110)),
+        "表语" => (Color32::from_rgb(233, 213, 255), Color32::from_rgb(107, 33, 168)),
+        _ => (Color32::from_rgb(241, 245, 249), Color32::from_rgb(71, 85, 105)),
+    }
+}
+
+/// 句子结构区块：句型标签（主谓 / 主谓宾 / 主谓双宾 / 主谓宾补 / 主系表）+ 对应成分。
+/// 成分里的英文单词同样可点击跳转查词。
+fn draw_sentence_structure(
+    ui: &mut egui::Ui,
+    st: &sentence::SentenceStructure,
+    jumped: &mut Option<String>,
+) {
+    if st.clauses.is_empty() && st.lead_clause.is_none() && st.tail_clause.is_none() {
+        return;
+    }
+    let draw_sub_clause = |ui: &mut egui::Ui, text: &str, jumped: &mut Option<String>| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().item_spacing.y = 2.0;
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(241, 245, 249))
+                .corner_radius(egui::CornerRadius::same(5))
+                .inner_margin(egui::Margin::symmetric(6, 1))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("从句")
+                            .size(11.0)
+                            .strong()
+                            .color(Color32::from_rgb(71, 85, 105)),
+                    );
+                });
+            ui.add_space(6.0);
+            render_mixed_links(
+                ui,
+                text,
+                12.0,
+                Color32::from_gray(105),
+                LINK_BLUE,
+                false,
+                jumped,
+            );
+        });
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("句子结构")
+                .size(12.5)
+                .strong()
+                .color(Color32::from_rgb(90, 102, 122)),
+        );
+    });
+    ui.add_space(3.0);
+
+    if let Some(lead) = &st.lead_clause {
+        draw_sub_clause(ui, lead, jumped);
+        ui.add_space(4.0);
+    }
+
+    let multi = st.clauses.len() > 1;
+    for (idx, c) in st.clauses.iter().enumerate() {
+        if idx > 0 {
+            ui.add_space(5.0);
+        }
+        ui.horizontal(|ui| {
+            if multi {
+                let mut lab = c.label.clone().unwrap_or_else(|| format!("分句 {}", idx + 1));
+                if let Some(conj) = &c.conj {
+                    lab.push_str(&format!("（{conj}）"));
+                }
+                ui.label(
+                    RichText::new(lab)
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::from_gray(110)),
+                );
+                ui.add_space(4.0);
+            }
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(219, 234, 254))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(147, 197, 253)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(7, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(c.pattern.as_str())
+                            .size(12.0)
+                            .strong()
+                            .color(Color32::from_rgb(30, 64, 175)),
+                    );
+                });
+            if !c.pattern_code.is_empty() {
+                ui.label(
+                    RichText::new(c.pattern_code.as_str())
+                        .size(10.5)
+                        .color(Color32::from_gray(135)),
+                );
+            }
+        });
+        ui.add_space(3.0);
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(247, 249, 252))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(228, 233, 242)))
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                for (pi, (role, text)) in c.parts.iter().enumerate() {
+                    if pi > 0 {
+                        ui.add_space(3.0);
+                    }
+                    let (bg, fg) = role_style(role);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        egui::Frame::NONE
+                            .fill(bg)
+                            .corner_radius(egui::CornerRadius::same(5))
+                            .inner_margin(egui::Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(role.as_str())
+                                        .size(11.0)
+                                        .strong()
+                                        .color(fg),
+                                );
+                            });
+                        ui.add_space(6.0);
+                        render_mixed_links(
+                            ui,
+                            text,
+                            13.0,
+                            Color32::from_rgb(30, 41, 59),
+                            LINK_BLUE,
+                            false,
+                            jumped,
+                        );
+                    });
+                }
+            });
+        if let Some(n) = &c.note {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(n.as_str())
+                    .size(11.0)
+                    .color(Color32::from_gray(135)),
+            );
+        }
+    }
+
+    if let Some(tail) = &st.tail_clause {
+        ui.add_space(4.0);
+        draw_sub_clause(ui, tail, jumped);
+    }
 }
 
 /// 控制面板手动搜索的查询类型判断：

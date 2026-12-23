@@ -21,6 +21,8 @@ features = [
     "Foundation",
     "Foundation_Collections",
     "Globalization",
+    "Media",
+    "Media_Control",
     "Media_Ocr",
     "Graphics_Imaging",
     "Storage_Streams",
