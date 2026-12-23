@@ -1,6 +1,8 @@
 //! 翻译查询：单词走有道词典接口，整句走 MyMemory 免费接口（带 HTML 实体解码）。
 
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -54,21 +56,57 @@ pub enum LookupOutcome {
     Error(String),
 }
 
-fn agent() -> ureq::Agent {
-    let tls = ureq::native_tls::TlsConnector::new().expect("初始化系统 TLS 失败");
-    ureq::AgentBuilder::new()
-        .tls_connector(std::sync::Arc::new(tls))
-        .timeout_connect(Duration::from_secs(6))
-        .timeout(Duration::from_secs(12))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) ScreenTranslate/0.1")
-        .build()
+/// 全局复用一个 HTTP Agent（含系统 TLS 连接器与连接池），避免每次查词都重新握手。
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        let tls = ureq::native_tls::TlsConnector::new().expect("初始化系统 TLS 失败");
+        ureq::AgentBuilder::new()
+            .tls_connector(Arc::new(tls))
+            .timeout_connect(Duration::from_secs(6))
+            .timeout(Duration::from_secs(12))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) ScreenTranslate/0.1")
+            .build()
+    })
 }
 
-pub fn lookup(query: &Query) -> LookupOutcome {
+const CACHE_LIMIT: usize = 256;
+
+fn cache() -> &'static Mutex<HashMap<String, Arc<LookupOutcome>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<LookupOutcome>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_key(query: &Query) -> String {
     match query {
+        Query::Word(w) => format!("w:{}", w.trim().to_lowercase()),
+        Query::Sentence(s) => format!("s:{}", s.trim()),
+    }
+}
+
+/// 查词 / 翻译入口：命中内存缓存直接返回，失败结果不缓存。
+pub fn lookup(query: &Query) -> LookupOutcome {
+    let key = cache_key(query);
+    if let Ok(map) = cache().lock() {
+        if let Some(hit) = map.get(&key) {
+            return (**hit).clone();
+        }
+    }
+    let outcome = match query {
         Query::Word(w) => lookup_word(w),
         Query::Sentence(s) => lookup_sentence(s),
+    };
+    if !matches!(outcome, LookupOutcome::Error(_)) {
+        if let Ok(mut map) = cache().lock() {
+            if map.len() >= CACHE_LIMIT {
+                if let Some(oldest) = map.keys().next().cloned() {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(key, Arc::new(outcome.clone()));
+        }
     }
+    outcome
 }
 
 fn lookup_word(word: &str) -> LookupOutcome {

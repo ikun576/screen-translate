@@ -54,9 +54,13 @@
 # 安装 Rust 后，在项目目录执行
 cargo build --release
 # 产物位于 target\release\screen-translate.exe
+
+# 可选：写入应用图标和文件版本信息（不依赖 rc.exe / windres）
+pwsh scripts\stamp-resources.ps1 -ExePath target\release\screen-translate.exe
 ```
 
 > 说明：本工具依赖 Windows 系统 OCR，需要在「设置 → 时间和语言 → 语言和区域」中安装英文（English）语言包；否则会提示当前系统不支持英文 OCR。
+> `assets/icon.ico` 由 `scripts/make-icon.ps1` 生成，可自行替换；`scripts/stamp-resources.ps1` 会把图标和版本资源直接写入 PE 文件。
 
 ## 依赖与接口说明
 
@@ -86,6 +90,11 @@ src/
   hotkey.rs     全局快捷键
   config.rs     配置读写
   favorites.rs  收藏夹与 CSV 导出
+assets/
+  icon.ico      应用图标（由 scripts/make-icon.ps1 生成）
+scripts/
+  make-icon.ps1         生成多尺寸图标
+  stamp-resources.ps1   向 exe 写入图标与版本信息
 ```
 
 ## 免责声明

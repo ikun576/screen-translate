@@ -210,6 +210,7 @@ fn main() -> eframe::Result<()> {
 enum Phase {
     Panel,
     PendingCapture { at: Instant },
+    Capturing,
     Overlay,
 }
 
@@ -236,12 +237,93 @@ enum CardState {
     Error(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LookupKind {
+    /// 全屏覆盖层里点选单词/拖选句子
+    Overlay,
+    /// 控制面板手动查词
+    Manual,
+    /// 悬浮球弹出的搜索框
+    Search,
+}
+
+impl LookupKind {
+    fn index(self) -> usize {
+        match self {
+            LookupKind::Overlay => 0,
+            LookupKind::Manual => 1,
+            LookupKind::Search => 2,
+        }
+    }
+}
+
+/// 发给查词工作线程的请求
+struct LookupJob {
+    req_id: u64,
+    kind: LookupKind,
+    query: translate::Query,
+}
+
 struct LookupMsg {
     req_id: u64,
-    /// true = 控制面板手动搜索框发起的查询；false = 全屏覆盖层里点选发起的查询
-    manual: bool,
+    kind: LookupKind,
     outcome: translate::LookupOutcome,
 }
+
+fn outcome_to_manual_state(outcome: translate::LookupOutcome) -> ManualState {
+    match outcome {
+        translate::LookupOutcome::Word(w) => ManualState::Word(w),
+        translate::LookupOutcome::Sentence {
+            source_text,
+            translation,
+            engine,
+        } => ManualState::Sentence {
+            source: source_text,
+            translation,
+            engine,
+        },
+        translate::LookupOutcome::Error(e) => ManualState::Error(e),
+    }
+}
+
+/// 唯一查词工作线程：串行处理请求、内存缓存命中直接返回；
+/// 忙时只保留每一类（覆盖层/手动/悬浮搜索）最新的一次请求，中间连点自动合并丢弃。
+fn spawn_lookup_worker(
+    rx: Receiver<LookupJob>,
+    tx: Sender<LookupMsg>,
+    ctx: egui::Context,
+) {
+    std::thread::spawn(move || {
+        let mut pending: [Option<LookupJob>; 3] = [None, None, None];
+        loop {
+            if pending.iter().all(|p| p.is_none()) {
+                match rx.recv() {
+                    Ok(job) => {
+                        let idx = job.kind.index();
+                        pending[idx] = Some(job);
+                    }
+                    Err(_) => break,
+                }
+            }
+            while let Ok(job) = rx.try_recv() {
+                let idx = job.kind.index();
+                pending[idx] = Some(job);
+            }
+            let Some(job) = pending.iter_mut().find_map(|p| p.take()) else {
+                continue;
+            };
+            let outcome = translate::lookup(&job.query);
+            let _ = tx.send(LookupMsg {
+                req_id: job.req_id,
+                kind: job.kind,
+                outcome,
+            });
+            ctx.request_repaint();
+        }
+    });
+}
+
+type CaptureRx = Receiver<Result<(capture::ScreenImage, Vec<Color32>), String>>;
 
 /// 控制面板「手动查词」的显示状态
 enum ManualState {
@@ -283,8 +365,9 @@ struct App {
     phase: Phase,
     overlay: Option<OverlayState>,
     ocr_rx: Option<Receiver<ocr::OcrMsg>>,
+    capture_rx: Option<CaptureRx>,
     lookup_rx: Receiver<LookupMsg>,
-    lookup_tx: Sender<LookupMsg>,
+    lookup_job_tx: Sender<LookupJob>,
     audio_tx: Sender<audio::AudioCmd>,
     next_gen: u64,
     saved_panel_pos: Option<Pos2>,
@@ -320,7 +403,6 @@ struct App {
     search_input: String,
     search_state: ManualState,
     search_req_id: u64,
-    search_rx: Option<Receiver<(u64, translate::LookupOutcome)>>,
     search_focus: bool,
     search_copied: bool,
     /// 上次吸附的悬浮球位置（物理像素），用于球被拖动时让小窗跟随
@@ -333,19 +415,14 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         let cfg = config::Config::load();
-        let (lookup_tx, lookup_rx) = channel();
+        let (lookup_tx, lookup_rx) = channel::<LookupMsg>();
+        let (lookup_job_tx, lookup_job_rx) = channel::<LookupJob>();
+        spawn_lookup_worker(lookup_job_rx, lookup_tx, cc.egui_ctx.clone());
         let audio_tx = audio::spawn_worker();
         let media_tx = media::spawn_worker();
         let floater_visible = cfg.floater_visible;
-        let floater_hwnd = floater::spawn(floater_visible);
-        // 悬浮球点击监视线程：点击后唤醒 egui 处理取词
-        let floater_ctx = cc.egui_ctx.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(30));
-            if floater::click_pending() {
-                floater_ctx.request_repaint();
-            }
-        });
+        // 悬浮球点击/拖动事件在 wndproc 内直接调用 egui::Context::request_repaint 唤醒界面，无需轮询线程
+        let floater_hwnd = floater::spawn(floater_visible, cc.egui_ctx.clone());
 
         let manager = match GlobalHotKeyManager::new() {
             Ok(m) => Some(m),
@@ -366,8 +443,9 @@ impl App {
             phase: Phase::Panel,
             overlay: None,
             ocr_rx: None,
+            capture_rx: None,
             lookup_rx,
-            lookup_tx,
+            lookup_job_tx,
             audio_tx,
             next_gen: 1,
             saved_panel_pos: None,
@@ -395,7 +473,6 @@ impl App {
             search_input: String::new(),
             search_state: ManualState::Idle,
             search_req_id: 0,
-            search_rx: None,
             search_focus: false,
             search_copied: false,
             search_last_ball: None,
@@ -491,91 +568,106 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(10));
     }
 
-    fn start_overlay(&mut self, ctx: &egui::Context) {
-        let img = match capture::capture_primary_screen() {
-            Ok(i) => i,
-            Err(e) => {
-                self.notice_error = Some(format!("截屏失败：{e}"));
-                self.phase = Phase::Panel;
-                if self.floater_visible {
-                    floater::set_visible(self.floater_hwnd, true);
-                }
-                self.media_pause_rx = None;
-                self.media_pause_ack_at = None;
-                let _ = self.media_tx.send(media::MediaCmd::Resume);
-                if self.used_space_pause {
-                    self.used_space_pause = false;
-                    let prev = self.prev_foreground;
-                    if prev != 0 {
-                        winfocus::restore_foreground(prev);
-                        self.pending_focus_restore = Some((
-                            Instant::now() + Duration::from_millis(120),
-                            prev,
-                            true,
-                        ));
-                    }
-                }
-                let pos = self.saved_panel_pos.unwrap_or_else(|| {
-                    let s = ctx.screen_rect();
-                    egui::pos2(((s.width() - PANEL_W) * 0.5).max(20.0), ((s.height() - PANEL_H) * 0.5).max(20.0))
-                });
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-                ctx.request_repaint();
-                return;
-            }
-        };
-        eprintln!(
-            "[capture] {}x{} ({} bytes)",
-            img.width,
-            img.height,
-            img.bgra.len()
-        );
-        debug_log(&format!(
-            "capture {}x{} ppp={} logical={}x{}",
-            img.width,
-            img.height,
-            ctx.pixels_per_point(),
-            img.width as f32 / ctx.pixels_per_point().max(0.1),
-            img.height as f32 / ctx.pixels_per_point().max(0.1)
-        ));
-
-        let pixels: Vec<Color32> = img
-            .bgra
-            .chunks_exact(4)
-            .map(|c| Color32::from_rgb(c[2], c[1], c[0]))
-            .collect();
-        let color_image = ColorImage {
-            size: [img.width, img.height],
-            pixels,
-        };
-        let texture = ctx.load_texture("screenshot", color_image, TextureOptions::LINEAR);
-
-        let ppp = ctx.pixels_per_point().max(0.1);
-        let logical_w = img.width as f32 / ppp;
-        let logical_h = img.height as f32 / ppp;
-
-        let gen = self.next_gen;
-        self.next_gen += 1;
-        let (tx, rx) = channel();
-        let ctx2 = ctx.clone();
-        let scale = self.cfg.ocr_scale;
-        let (w, h) = (img.width, img.height);
-        let bgra = img.bgra;
-        std::thread::spawn(move || {
-            let result = ocr::recognize(&bgra, w, h, scale);
-            if let Ok(words) = &result {
-                eprintln!("[ocr] 识别到 {} 个单词", words.len());
-            }
-            let _ = tx.send(ocr::OcrMsg { gen, result });
-            ctx2.request_repaint();
+    /// 在后台线程完成 GDI 截屏 + BGRA→Color32 像素转换，避免卡住 UI 主线程
+fn start_capture_async(&mut self, ctx: &egui::Context) {
+    let (tx, rx) = channel::<Result<(capture::ScreenImage, Vec<Color32>), String>>();
+    self.capture_rx = Some(rx);
+    self.phase = Phase::Capturing;
+    let c = ctx.clone();
+    std::thread::spawn(move || {
+        let res = capture::capture_primary_screen().map(|img| {
+            let pixels: Vec<Color32> = img
+                .bgra
+                .chunks_exact(4)
+                .map(|p| Color32::from_rgb(p[2], p[1], p[0]))
+                .collect();
+            (img, pixels)
         });
-        self.ocr_rx = Some(rx);
+        let _ = tx.send(res);
+        c.request_repaint();
+    });
+    ctx.request_repaint();
+}
 
-        self.overlay = Some(OverlayState {
-            gen,
-            img_w: img.width,
-            img_h: img.height,
-            texture,
+fn capture_failed(&mut self, ctx: &egui::Context, e: String) {
+    self.notice_error = Some(format!("截屏失败：{e}"));
+    self.phase = Phase::Panel;
+    if self.floater_visible {
+        floater::set_visible(self.floater_hwnd, true);
+    }
+    self.media_pause_rx = None;
+    self.media_pause_ack_at = None;
+    let _ = self.media_tx.send(media::MediaCmd::Resume);
+    if self.used_space_pause {
+        self.used_space_pause = false;
+        let prev = self.prev_foreground;
+        if prev != 0 {
+            winfocus::restore_foreground(prev);
+            self.pending_focus_restore =
+                Some((Instant::now() + Duration::from_millis(120), prev, true));
+        }
+    }
+    let pos = self.saved_panel_pos.unwrap_or_else(|| {
+        let s = ctx.screen_rect();
+        egui::pos2(
+            ((s.width() - PANEL_W) * 0.5).max(20.0),
+            ((s.height() - PANEL_H) * 0.5).max(20.0),
+        )
+    });
+    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+    ctx.request_repaint();
+}
+
+/// 收到后台截屏结果后：主线程只上传纹理，再交给 OCR 线程识别
+fn enter_overlay(
+    &mut self,
+    ctx: &egui::Context,
+    img: capture::ScreenImage,
+    pixels: Vec<Color32>,
+) {
+    let width = img.width;
+    let height = img.height;
+    eprintln!("[capture] {}x{} ({} bytes)", width, height, img.bgra.len());
+    debug_log(&format!(
+        "capture {}x{} ppp={} logical={}x{}",
+        width,
+        height,
+        ctx.pixels_per_point(),
+        width as f32 / ctx.pixels_per_point().max(0.1),
+        height as f32 / ctx.pixels_per_point().max(0.1)
+    ));
+
+    let color_image = ColorImage {
+        size: [width, height],
+        pixels,
+    };
+    let texture = ctx.load_texture("screenshot", color_image, TextureOptions::LINEAR);
+
+    let ppp = ctx.pixels_per_point().max(0.1);
+    let logical_w = width as f32 / ppp;
+    let logical_h = height as f32 / ppp;
+
+    let gen = self.next_gen;
+    self.next_gen += 1;
+    let (tx, rx) = channel();
+    let ctx2 = ctx.clone();
+    let scale = self.cfg.ocr_scale;
+    let bgra = img.bgra;
+    std::thread::spawn(move || {
+        let result = ocr::recognize(&bgra, width, height, scale);
+        if let Ok(words) = &result {
+            eprintln!("[ocr] 识别到 {} 个单词", words.len());
+        }
+        let _ = tx.send(ocr::OcrMsg { gen, result });
+        ctx2.request_repaint();
+    });
+    self.ocr_rx = Some(rx);
+
+    self.overlay = Some(OverlayState {
+        gen,
+        img_w: width,
+        img_h: height,
+        texture,
             words: Vec::new(),
             ocr_done: false,
             ocr_error: None,
@@ -647,7 +739,7 @@ impl App {
     }
 
     /// 控制面板手动搜索：单词/短语走词典（有道），长句走整句翻译（MyMemory）
-    fn start_manual_lookup(&mut self, ctx: &egui::Context) {
+    fn start_manual_lookup(&mut self, _ctx: &egui::Context) {
         let text = self.manual_input.trim().to_string();
         if text.is_empty() {
             return;
@@ -658,17 +750,10 @@ impl App {
         self.manual_state = ManualState::Loading;
         let query = classify_manual_query(&text);
         debug_log(&format!("manual lookup: {text:?} -> {query:?}"));
-        let tx = self.lookup_tx.clone();
-        let c = ctx.clone();
-        std::thread::spawn(move || {
-            let outcome = translate::lookup(&query);
-            debug_log(&format!("manual lookup done for {query:?}"));
-            let _ = tx.send(LookupMsg {
-                req_id,
-                manual: true,
-                outcome,
-            });
-            c.request_repaint();
+        let _ = self.lookup_job_tx.send(LookupJob {
+            req_id,
+            kind: LookupKind::Manual,
+            query,
         });
     }
 
@@ -684,14 +769,12 @@ impl App {
         self.search_state = ManualState::Loading;
         let query = classify_manual_query(&text);
         debug_log(&format!("floater search: {text:?} -> {query:?}"));
-        let (tx, rx) = channel::<(u64, translate::LookupOutcome)>();
-        self.search_rx = Some(rx);
-        let c = self.repaint_ctx.clone();
-        std::thread::spawn(move || {
-            let outcome = translate::lookup(&query);
-            let _ = tx.send((req_id, outcome));
-            c.request_repaint();
+        let _ = self.lookup_job_tx.send(LookupJob {
+            req_id,
+            kind: LookupKind::Search,
+            query,
         });
+        self.repaint_ctx.request_repaint();
     }
 
     /// 悬浮查词小窗（无边框置顶长方形面板）：紧贴在悬浮球旁，搜索框 + 结果，卡片内英文单词可点击跳转
@@ -747,47 +830,6 @@ impl App {
             }
             if vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 close = true;
-            }
-
-            // 收取查询结果
-            let mut got: Option<(u64, translate::LookupOutcome)> = None;
-            let mut disconnected = false;
-            if let Some(rx) = &self.search_rx {
-                loop {
-                    match rx.try_recv() {
-                        Ok((id, outcome)) => {
-                            if id == self.search_req_id {
-                                got = Some((id, outcome));
-                                break;
-                            }
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if disconnected {
-                self.search_rx = None;
-            }
-            if let Some((_, outcome)) = got {
-                self.search_rx = None;
-                self.search_copied = false;
-                self.search_state = match outcome {
-                    translate::LookupOutcome::Word(w) => ManualState::Word(w),
-                    translate::LookupOutcome::Sentence {
-                        source_text,
-                        translation,
-                        engine,
-                    } => ManualState::Sentence {
-                        source: source_text,
-                        translation,
-                        engine,
-                    },
-                    translate::LookupOutcome::Error(e) => ManualState::Error(e),
-                };
             }
 
             let mut submit = false;
@@ -1585,13 +1627,14 @@ impl eframe::App for App {
             Phase::Panel => {
                 // 收取手动查询结果（以及覆盖层期间暂存的）
                 let mut manual_msgs: Vec<LookupMsg> = std::mem::take(&mut self.manual_inbox);
+                let mut search_msgs: Vec<LookupMsg> = Vec::new();
                 loop {
                     match self.lookup_rx.try_recv() {
-                        Ok(m) => {
-                            if m.manual {
-                                manual_msgs.push(m);
-                            }
-                        }
+                        Ok(m) => match m.kind {
+                            LookupKind::Manual => manual_msgs.push(m),
+                            LookupKind::Search => search_msgs.push(m),
+                            LookupKind::Overlay => {}
+                        },
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => break,
                     }
@@ -1599,19 +1642,14 @@ impl eframe::App for App {
                 for m in manual_msgs {
                     if m.req_id == self.manual_req_id {
                         self.manual_copied = false;
-                        self.manual_state = match m.outcome {
-                            translate::LookupOutcome::Word(w) => ManualState::Word(w),
-                            translate::LookupOutcome::Sentence {
-                                source_text,
-                                translation,
-                                engine,
-                            } => ManualState::Sentence {
-                                source: source_text,
-                                translation,
-                                engine,
-                            },
-                            translate::LookupOutcome::Error(e) => ManualState::Error(e),
-                        };
+                        self.manual_state = outcome_to_manual_state(m.outcome);
+                        ctx.request_repaint();
+                    }
+                }
+                for m in search_msgs {
+                    if m.req_id == self.search_req_id {
+                        self.search_copied = false;
+                        self.search_state = outcome_to_manual_state(m.outcome);
                         ctx.request_repaint();
                     }
                 }
@@ -1678,9 +1716,37 @@ impl eframe::App for App {
                     None => elapsed >= Duration::from_millis(350),
                 };
                 if elapsed >= Duration::from_millis(120) && paused_ready {
-                    self.start_overlay(ctx);
+                    self.start_capture_async(ctx);
                 } else {
                     ctx.request_repaint_after(Duration::from_millis(8));
+                }
+            }
+            Phase::Capturing => {
+                // 接收后台截屏 + 像素转换结果
+                let mut frame: Option<Result<(capture::ScreenImage, Vec<Color32>), String>> =
+                    None;
+                if let Some(rx) = &self.capture_rx {
+                    match rx.try_recv() {
+                        Ok(res) => frame = Some(res),
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => {
+                            frame = Some(Err("截屏线程异常退出".to_string()));
+                        }
+                    }
+                }
+                if let Some(res) = frame {
+                    self.capture_rx = None;
+                    match res {
+                        Ok((img, pixels)) => self.enter_overlay(ctx, img, pixels),
+                        Err(e) => self.capture_failed(ctx, e),
+                    }
+                } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    // 截屏等待期间按 Esc 取消
+                    self.capture_rx = None;
+                    self.close_overlay(ctx);
+                } else {
+                    // 正常情况下工作线程完成后会 request_repaint；这里仅作兜底
+                    ctx.request_repaint_after(Duration::from_millis(40));
                 }
             }
             Phase::Overlay => {
@@ -1704,18 +1770,25 @@ impl eframe::App for App {
                 }
                 // 接收查询结果
                 let mut lookup_msgs = Vec::new();
+                let mut search_msgs = Vec::new();
                 loop {
                     match self.lookup_rx.try_recv() {
-                        Ok(m) => {
-                            if m.manual {
+                        Ok(m) => match m.kind {
+                            LookupKind::Manual => {
                                 // 面板手动查询的结果先存起来，回到面板后显示
                                 self.manual_inbox.push(m);
-                            } else {
-                                lookup_msgs.push(m);
                             }
-                        }
+                            LookupKind::Search => search_msgs.push(m),
+                            LookupKind::Overlay => lookup_msgs.push(m),
+                        },
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => break,
+                    }
+                }
+                for m in search_msgs {
+                    if m.req_id == self.search_req_id {
+                        self.search_copied = false;
+                        self.search_state = outcome_to_manual_state(m.outcome);
                     }
                 }
 
@@ -1764,7 +1837,7 @@ impl eframe::App for App {
                         ctx,
                         ov,
                         &self.audio_tx,
-                        &self.lookup_tx,
+                        &self.lookup_job_tx,
                         &mut self.favorites,
                         &mut close,
                     );
@@ -2031,9 +2104,9 @@ fn join_words(parts: &[&str]) -> String {
 }
 
 fn start_lookup(
-    ctx: &egui::Context,
+    _ctx: &egui::Context,
     ov: &mut OverlayState,
-    lookup_tx: &Sender<LookupMsg>,
+    lookup_job_tx: &Sender<LookupJob>,
     query: translate::Query,
     anchor: Rect,
 ) {
@@ -2045,17 +2118,10 @@ fn start_lookup(
         size: Vec2::new(320.0, 110.0),
         copied: false,
     });
-    let tx = lookup_tx.clone();
-    let c = ctx.clone();
-    std::thread::spawn(move || {
-        let outcome = translate::lookup(&query);
-        debug_log(&format!("lookup done for {query:?}"));
-        let _ = tx.send(LookupMsg {
-            req_id,
-            manual: false,
-            outcome,
-        });
-        c.request_repaint();
+    let _ = lookup_job_tx.send(LookupJob {
+        req_id,
+        kind: LookupKind::Overlay,
+        query,
     });
 }
 
@@ -2063,7 +2129,7 @@ fn overlay_frame(
     ctx: &egui::Context,
     ov: &mut OverlayState,
     audio_tx: &Sender<audio::AudioCmd>,
-    lookup_tx: &Sender<LookupMsg>,
+    lookup_job_tx: &Sender<LookupJob>,
     favorites: &mut favorites::Favorites,
     close: &mut bool,
 ) {
@@ -2148,7 +2214,7 @@ fn overlay_frame(
                                             start_lookup(
                                                 ctx,
                                                 ov,
-                                                lookup_tx,
+                                                lookup_job_tx,
                                                 translate::Query::Word(q),
                                                 anchor,
                                             );
@@ -2172,7 +2238,7 @@ fn overlay_frame(
                                         start_lookup(
                                             ctx,
                                             ov,
-                                            lookup_tx,
+                                            lookup_job_tx,
                                             translate::Query::Sentence(text),
                                             anchor,
                                         );
@@ -2193,7 +2259,7 @@ fn overlay_frame(
                                         start_lookup(
                                             ctx,
                                             ov,
-                                            lookup_tx,
+                                            lookup_job_tx,
                                             translate::Query::Word(q),
                                             anchor,
                                         );
@@ -2336,9 +2402,10 @@ fn overlay_frame(
     ov.hint_rect = hint_resp.response.rect;
 
     // ---------- 查询结果卡片 ----------
-    draw_card(ctx, ov, audio_tx, lookup_tx, favorites, screen_rect);
+    draw_card(ctx, ov, audio_tx, lookup_job_tx, favorites, screen_rect);
 
-    ctx.request_repaint();
+    // 不再无条件 request_repaint：指针/键盘事件与后台查询、OCR 完成时会自然唤醒重绘，
+    // 静止悬停在取词层上时保持零重绘，避免满帧空转。
 }
 
 fn draw_word_highlight(
@@ -2383,7 +2450,7 @@ fn draw_card(
     ctx: &egui::Context,
     ov: &mut OverlayState,
     audio_tx: &Sender<audio::AudioCmd>,
-    lookup_tx: &Sender<LookupMsg>,
+    lookup_job_tx: &Sender<LookupJob>,
     favorites: &mut favorites::Favorites,
     screen: Rect,
 ) {
@@ -2483,7 +2550,7 @@ fn draw_card(
     // 点击了卡片里的某个英文单词：跳转到这个单词的翻译（卡片位置保持不变）
     if let Some(w) = jumped {
         debug_log(&format!("card word jump -> {w}"));
-        start_lookup(ctx, ov, lookup_tx, translate::Query::Word(w), anchor);
+        start_lookup(ctx, ov, lookup_job_tx, translate::Query::Word(w), anchor);
     }
 }
 

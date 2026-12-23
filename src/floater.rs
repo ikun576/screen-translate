@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::OnceLock;
 
 const WIN_W: i32 = 56;
 const WIN_H: i32 = 56;
@@ -31,6 +32,14 @@ const DT_VCENTER: u32 = 0x0004;
 const DT_SINGLELINE: u32 = 0x0020;
 
 static CLICKED: AtomicBool = AtomicBool::new(false);
+/// 用于在 wndproc 收到点击/拖动时直接唤醒 egui，代替主线程 30ms 轮询线程
+static REPAINT_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+
+fn wake_ui() {
+    if let Some(ctx) = REPAINT_CTX.get() {
+        ctx.request_repaint();
+    }
+}
 static DRAGGING: AtomicBool = AtomicBool::new(false);
 static MOVED: AtomicBool = AtomicBool::new(false);
 static START_CUR_X: AtomicI32 = AtomicI32::new(0);
@@ -285,6 +294,8 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, w: usize, l: isize) -> 
                         0,
                         SWP_NOSIZE | SWP_NOACTIVATE,
                     );
+                    // 拖动时让打开的搜索框跟随移动
+                    wake_ui();
                 }
             }
             0
@@ -303,6 +314,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, w: usize, l: isize) -> 
                     save_pos(wr.left, wr.top);
                 } else {
                     CLICKED.store(true, Ordering::SeqCst);
+                    wake_ui();
                 }
             }
             0
@@ -320,7 +332,8 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, w: usize, l: isize) -> 
 }
 
 /// 启动悬浮球消息线程，返回悬浮球窗口句柄。
-pub fn spawn(visible: bool) -> isize {
+pub fn spawn(visible: bool, ctx: eframe::egui::Context) -> isize {
+    let _ = REPAINT_CTX.set(ctx);
     let (tx, rx) = channel::<isize>();
     std::thread::spawn(move || unsafe {
         let h_instance = GetModuleHandleW(std::ptr::null());
@@ -412,11 +425,6 @@ pub fn set_visible(hwnd: isize, visible: bool) {
             ShowWindow(hwnd, SW_HIDE);
         }
     }
-}
-
-/// 主线程轮询：是否有点击事件（不清除标志）
-pub fn click_pending() -> bool {
-    CLICKED.load(Ordering::SeqCst)
 }
 
 /// 取走并清除一次点击事件
