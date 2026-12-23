@@ -273,6 +273,7 @@ struct LookupMsg {
 fn outcome_to_manual_state(outcome: translate::LookupOutcome) -> ManualState {
     match outcome {
         translate::LookupOutcome::Word(w) => ManualState::Word(w),
+        translate::LookupOutcome::Chinese(c) => ManualState::WordList(c),
         translate::LookupOutcome::Sentence {
             source_text,
             translation,
@@ -330,6 +331,8 @@ enum ManualState {
     Idle,
     Loading,
     Word(translate::WordResult),
+    /// 中文反查英文：多个相关单词 / 短语列表
+    WordList(translate::ChineseResult),
     Sentence {
         source: String,
         translation: String,
@@ -377,6 +380,8 @@ struct App {
     manual_state: ManualState,
     manual_req_id: u64,
     manual_copied: bool,
+    /// 从中文反查列表点进二级详情页时保存的列表快照：(原始查询词, 列表结果)
+    manual_back: Option<(String, translate::ChineseResult)>,
     /// 覆盖层打开期间到达的手动查询结果，暂存到这里，回到面板后再显示
     manual_inbox: Vec<LookupMsg>,
     favorites: favorites::Favorites,
@@ -403,6 +408,8 @@ struct App {
     search_input: String,
     search_state: ManualState,
     search_req_id: u64,
+    /// 悬浮搜索框里从中文反查列表点进详情页时保存的列表快照
+    search_back: Option<(String, translate::ChineseResult)>,
     search_focus: bool,
     search_copied: bool,
     /// 上次吸附的悬浮球位置（物理像素），用于球被拖动时让小窗跟随
@@ -455,6 +462,7 @@ impl App {
             manual_state: ManualState::Idle,
             manual_req_id: 0,
             manual_copied: false,
+            manual_back: None,
             manual_inbox: Vec::new(),
             favorites: favorites::Favorites::load(),
             favorites_expanded: false,
@@ -473,6 +481,7 @@ impl App {
             search_input: String::new(),
             search_state: ManualState::Idle,
             search_req_id: 0,
+            search_back: None,
             search_focus: false,
             search_copied: false,
             search_last_ball: None,
@@ -834,6 +843,9 @@ fn enter_overlay(
 
             let mut submit = false;
             let mut jump: Option<String> = None;
+            let mut list_click: Option<String> = None;
+            let mut list_snapshot: Option<(String, translate::ChineseResult)> = None;
+            let mut back_clicked = false;
             let focus_now = self.search_focus;
             self.search_focus = false;
 
@@ -855,7 +867,7 @@ fn enter_overlay(
                         let search_id = egui::Id::new("floater_search_input");
                         let mut search_out = egui::TextEdit::singleline(&mut self.search_input)
                             .id(search_id)
-                            .hint_text("输入英文单词、短语或句子…（右键粘贴）")
+                            .hint_text("输入英文 / 中文词语或句子…（右键粘贴）")
                             .desired_width(input_w)
                             .margin(egui::Margin::symmetric(10, 7))
                             .show(ui);
@@ -931,18 +943,37 @@ fn enter_overlay(
                     egui::ScrollArea::vertical()
                         .id_salt("floater_search_scroll")
                         .auto_shrink([false, false])
-                        .show(ui, |ui| match &self.search_state {
+                        .show(ui, |ui| {
+                            if let Some((orig, _)) = &self.search_back {
+                                let label = format!(
+                                    "← 返回「{}」相关词",
+                                    translate::truncate_chars(orig, 12)
+                                );
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(37, 99, 235)),
+                                )
+                                .fill(Color32::from_rgb(234, 241, 255))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(202, 221, 255)))
+                                .corner_radius(egui::CornerRadius::same(6));
+                                if ui.add(btn).clicked() {
+                                    back_clicked = true;
+                                }
+                                ui.add_space(6.0);
+                            }
+                            match &self.search_state {
                             ManualState::Idle => {
                                 ui.add_space(60.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("输入英文单词、短语或句子，按 Enter 查询")
+                                        RichText::new("输入英文单词、中文词语或句子，按 Enter 查询")
                                             .size(13.0)
                                             .color(Color32::from_gray(140)),
                                     );
                                     ui.add_space(4.0);
                                     ui.label(
-                                        RichText::new("查询结果里的英文单词都可以点击跳转")
+                                        RichText::new("查中文会列出多个相关英文词，点击可看详情")
                                             .size(11.5)
                                             .color(Color32::from_gray(160)),
                                     );
@@ -969,6 +1000,12 @@ fn enter_overlay(
                                     &mut self.favorites,
                                 ) {
                                     jump = Some(jw);
+                                }
+                            }
+                            ManualState::WordList(list) => {
+                                if let Some(w) = draw_word_list(ui, list) {
+                                    list_click = Some(w);
+                                    list_snapshot = Some((list.query.clone(), list.clone()));
                                 }
                             }
                             ManualState::Sentence {
@@ -1002,10 +1039,24 @@ fn enter_overlay(
                                     .wrap(),
                                 );
                             }
+                            }
                         });
                 });
 
-            if submit {
+            if back_clicked {
+                if let Some((orig, list)) = self.search_back.take() {
+                    // 作废可能还在途中的详情查询结果，避免回来后又把列表覆盖掉
+                    self.search_req_id += 1;
+                    self.search_input = orig;
+                    self.search_state = ManualState::WordList(list);
+                    self.search_copied = false;
+                }
+            } else if submit {
+                self.search_back = None;
+                self.start_search_lookup();
+            } else if let Some(w) = list_click {
+                self.search_back = list_snapshot.take();
+                self.search_input = w;
                 self.start_search_lookup();
             } else if let Some(w) = jump {
                 self.search_input = w;
@@ -1096,6 +1147,9 @@ fn enter_overlay(
         let mut cancel_recording = false;
         let mut submit_manual = false;
         let mut jump_word: Option<String> = None;
+        let mut list_click: Option<String> = None;
+        let mut list_snapshot: Option<(String, translate::ChineseResult)> = None;
+        let mut back_clicked = false;
         let mut do_export = false;
         let mut remove_fav: Option<String> = None;
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1248,7 +1302,7 @@ fn enter_overlay(
                 let manual_id = ui.make_persistent_id("manual_query_input");
                 let mut manual_out = egui::TextEdit::singleline(&mut self.manual_input)
                     .id(manual_id)
-                    .hint_text("输入英文单词、短语或句子…（右键粘贴）")
+                    .hint_text("输入英文 / 中文词语或句子…（右键粘贴）")
                     .desired_width(input_w)
                     .margin(egui::Margin::symmetric(10, 7))
                     .show(ui);
@@ -1321,19 +1375,39 @@ fn enter_overlay(
                     egui::ScrollArea::vertical()
                         .id_salt("manual_result_scroll")
                         .auto_shrink([false, false])
-                        .show(ui, |ui| match &self.manual_state {
+                        .show(ui, |ui| {
+                            if let Some((orig, _)) = &self.manual_back {
+                                let label = format!(
+                                    "← 返回「{}」相关词",
+                                    translate::truncate_chars(orig, 12)
+                                );
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(37, 99, 235)),
+                                )
+                                .fill(Color32::from_rgb(234, 241, 255))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(202, 221, 255)))
+                                .corner_radius(egui::CornerRadius::same(6));
+                                if ui.add(btn).clicked() {
+                                    back_clicked = true;
+                                }
+                                ui.add_space(6.0);
+                            }
+                            match &self.manual_state {
                             ManualState::Idle => {
                                 ui.add_space(78.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("在上方输入英文，按 Enter 或点击「查询」")
+                                        RichText::new("在上方输入英文或中文词语，按 Enter 或点击「查询」")
                                             .size(13.5)
                                             .color(Color32::from_gray(140)),
                                     );
                                     ui.add_space(4.0);
                                     ui.label(
                                         RichText::new(
-                                            "单词 / 短语：音标 · 词性 · 释义 · 发音",
+                                            "英文：音标 · 词性 · 释义 · 发音；中文：列出多个相关英文词",
                                         )
                                         .size(12.0)
                                         .color(Color32::from_gray(160)),
@@ -1362,6 +1436,12 @@ fn enter_overlay(
                                     draw_word_card(ui, w, &self.audio_tx, None, &mut self.favorites)
                                 {
                                     jump_word = Some(jw);
+                                }
+                            }
+                            ManualState::WordList(list) => {
+                                if let Some(w) = draw_word_list(ui, list) {
+                                    list_click = Some(w);
+                                    list_snapshot = Some((list.query.clone(), list.clone()));
                                 }
                             }
                             ManualState::Sentence {
@@ -1400,6 +1480,7 @@ fn enter_overlay(
                                         .size(11.5)
                                         .color(Color32::from_gray(140)),
                                 );
+                            }
                             }
                         });
                 });
@@ -1574,7 +1655,20 @@ fn enter_overlay(
             self.recording = false;
             self.record_notice = None;
         }
-        if submit_manual {
+        if back_clicked {
+            if let Some((orig, list)) = self.manual_back.take() {
+                // 作废可能还在途中的详情查询结果，避免回来后又把列表覆盖掉
+                self.manual_req_id += 1;
+                self.manual_input = orig;
+                self.manual_state = ManualState::WordList(list);
+                self.manual_copied = false;
+            }
+        } else if submit_manual {
+            self.manual_back = None;
+            self.start_manual_lookup(ctx);
+        } else if let Some(w) = list_click {
+            self.manual_back = list_snapshot.take();
+            self.manual_input = w;
             self.start_manual_lookup(ctx);
         } else if let Some(w) = jump_word {
             self.manual_input = w;
@@ -1642,6 +1736,9 @@ impl eframe::App for App {
                 for m in manual_msgs {
                     if m.req_id == self.manual_req_id {
                         self.manual_copied = false;
+                        if matches!(&m.outcome, translate::LookupOutcome::Chinese(_)) {
+                            self.manual_back = None;
+                        }
                         self.manual_state = outcome_to_manual_state(m.outcome);
                         ctx.request_repaint();
                     }
@@ -1649,6 +1746,9 @@ impl eframe::App for App {
                 for m in search_msgs {
                     if m.req_id == self.search_req_id {
                         self.search_copied = false;
+                        if matches!(&m.outcome, translate::LookupOutcome::Chinese(_)) {
+                            self.search_back = None;
+                        }
                         self.search_state = outcome_to_manual_state(m.outcome);
                         ctx.request_repaint();
                     }
@@ -1788,6 +1888,9 @@ impl eframe::App for App {
                 for m in search_msgs {
                     if m.req_id == self.search_req_id {
                         self.search_copied = false;
+                        if matches!(&m.outcome, translate::LookupOutcome::Chinese(_)) {
+                            self.search_back = None;
+                        }
                         self.search_state = outcome_to_manual_state(m.outcome);
                     }
                 }
@@ -1828,6 +1931,9 @@ impl eframe::App for App {
                                         translation,
                                         engine,
                                     },
+                                    translate::LookupOutcome::Chinese(_) => {
+                                        CardState::Error("中文反查请在主界面或悬浮搜索框使用".to_string())
+                                    }
                                     translate::LookupOutcome::Error(e) => CardState::Error(e),
                                 };
                             }
@@ -2552,6 +2658,113 @@ fn draw_card(
         debug_log(&format!("card word jump -> {w}"));
         start_lookup(ctx, ov, lookup_job_tx, translate::Query::Word(w), anchor);
     }
+}
+
+/// 中文反查结果列表：展示所有相关英文单词 / 短语，整行可点击进入二级详情页
+fn draw_word_list(ui: &mut egui::Ui, res: &translate::ChineseResult) -> Option<String> {
+    let mut clicked: Option<String> = None;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(&res.query)
+                .size(22.0)
+                .strong()
+                .color(Color32::from_rgb(20, 26, 38)),
+        );
+        if let Some(p) = &res.phonetic {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("/{p}/"))
+                    .size(13.0)
+                    .color(Color32::from_gray(120)),
+            );
+        }
+    });
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(format!(
+            "汉英相关词 · {} 个 · 点击任意词条查看详细释义",
+            res.items.len()
+        ))
+        .size(12.0)
+        .color(Color32::from_gray(140)),
+    );
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(2.0);
+
+    let row_h = 34.0_f32;
+    for (i, item) in res.items.iter().enumerate() {
+        let full_w = ui.available_width();
+        let pos = ui.cursor().min;
+        let rect_guess = egui::Rect::from_min_size(pos, egui::vec2(full_w, row_h));
+        let hovered = ui.rect_contains_pointer(rect_guess);
+        if hovered {
+            ui.painter().rect_filled(
+                rect_guess,
+                egui::CornerRadius::same(6),
+                Color32::from_rgb(232, 240, 255),
+            );
+        }
+        let inner = ui.allocate_ui_with_layout(
+            egui::vec2(full_w, row_h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(&item.word)
+                        .size(16.0)
+                        .strong()
+                        .color(if hovered {
+                            Color32::from_rgb(20, 72, 190)
+                        } else {
+                            Color32::from_rgb(28, 64, 145)
+                        }),
+                );
+                ui.add_space(8.0);
+                let rem = ui.available_width();
+                let gloss_w = (rem - 18.0).max(30.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(gloss_w, row_h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&item.gloss)
+                                    .size(12.5)
+                                    .color(Color32::from_gray(105)),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                ui.label(
+                    RichText::new("›")
+                        .size(17.0)
+                        .color(Color32::from_gray(150)),
+                );
+            },
+        );
+        let rect = inner.response.rect;
+        let resp = ui.interact(
+            rect,
+            ui.make_persistent_id(("cn_word_item", i, &item.word)),
+            egui::Sense::click(),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            clicked = Some(item.word.clone());
+        }
+        ui.add_space(1.0);
+    }
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(format!("来源：{}", res.source))
+            .size(11.0)
+            .color(Color32::from_gray(140)),
+    );
+    clicked
 }
 
 fn draw_word_card(
